@@ -1,0 +1,27 @@
+ONLINE CHALANE KE LIYE (phone se PDF seedha WhatsApp par bhejne ke liye zaroori)
+================================================================================
+1. GitHub par nayi PRIVATE repo banakar is folder ki saari files daalein
+   (secrets.toml, lr.db aur venv NAHI).
+2. Supabase > SQL Editor mein ye Run karein (Laxmi Cargo ki apni alag table):
+
+   create table if not exists public.lr_laxmi (
+     lr_no text primary key,
+     data text not null,
+     updated timestamptz default now()
+   );
+   grant usage on schema public to service_role;
+   grant all on table public.lr_laxmi to service_role;
+   alter table public.lr_laxmi enable row level security;
+
+3. share.streamlit.io > New app > repo chunein > app.py.
+   Settings > Secrets mein:
+   GEMINI_API_KEY = "..."
+   SUPABASE_URL = "https://xxxx.supabase.co"
+   SUPABASE_KEY = "service_role key"
+   LR_TABLE = "lr_laxmi"
+4. App kholkar TURANT password set karein (jo pehle kholega wahi password banayega).
+5. Company Details > "App ka online link" mein app ka link daalein aur Save karein.
+   Ab LR ke QR aur WhatsApp message mein us LR ka link jaayega.
+
+Dhyaan: Supabase ke bina online chalayi to app restart hone par LR mit jaayengi.
+Laptop ke lr.db wali LR online apne aap nahi jaatin.

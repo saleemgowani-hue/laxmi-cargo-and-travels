@@ -1,0 +1,9 @@
+streamlit>=1.40,<=1.69.0
+google-genai
+anthropic
+openai
+reportlab
+pandas
+requests
+pymupdf
+openpyxl
