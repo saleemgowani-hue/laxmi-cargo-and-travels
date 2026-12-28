@@ -3581,6 +3581,20 @@ def login_gate():
 if "k" in st.query_params:
     doc_viewer()
 
+# ---------- SOFTWARE_ACCESS (Secrets): "on" / "off" - poora software chalu ya band ----------
+def access_on():
+    """Secrets mein SOFTWARE_ACCESS na ho to chalu. off / false / no / 0 / band = band."""
+    v = next((v for k, v in S.items() if str(k).strip().upper() == "SOFTWARE_ACCESS"), "on")
+    return str(v).strip().lower() not in ("off", "false", "no", "0", "band", "stop", "disabled")
+
+if not access_on():
+    st.session_state["auth"] = False      # jo pehle se login hain wo bhi bahar
+    st.title("🚚 " + (cfg("COMPANY_NAME") or "Voice LR"))
+    st.error("🔒 Software ka access abhi band hai.")
+    st.info(str(S.get("ACCESS_MESSAGE") or "Dobara chalu karwane ke liye SSG Softech Solution se sampark karein: 9993199719"))
+    st.caption("Aapka saara data surakshit hai.")
+    st.stop()
+
 login_gate()
 
 # ---------- UI ----------
