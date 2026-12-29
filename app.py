@@ -3604,6 +3604,7 @@ if os.path.exists(LOGO):
     _h1.image(LOGO, width=130)
 _h2.title(cfg("COMPANY_NAME"))
 _h2.caption("Bolkar LR, Bill aur Truck Report")
+st.title("🎤 बोलकर या फॉर्म भरकर LR बनाएं")
 st.markdown("<style>[data-testid=stMetricValue]{font-size:1.45rem}</style>", unsafe_allow_html=True)   # badi rakam poori dikhe
 # ---------- 💾 Backup / Restore (saara data ek file mein; password kabhi file mein nahi jaata) ----------
 def _bk_skip(k):
