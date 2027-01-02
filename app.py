@@ -107,6 +107,8 @@ def lr_pack(d):
         o["bill"] = d["bill"]
     if d.get("billed_in"):   # ye LR kisi doosri LR ke bill mein juda hai
         o["billed_in"] = d["billed_in"]
+    if d.get("no_lr"):       # bina LR ka bill (sirf invoice)
+        o["no_lr"] = True
     return o
 
 def _from_row(r):
@@ -123,7 +125,7 @@ def _from_row(r):
     d["_updated"] = r.get("updated") or r.get("created") or ""
     return d
 
-def lr_all():
+def _lr_all_raw():
     """Saare saved LR, sabse naya pehle."""
     sb = _sb()
     if sb:
@@ -142,12 +144,26 @@ def lr_all():
         rows = [dict(x) for x in c.execute("select * from lr order by coalesce(updated, created) desc, id desc")]
     return [_from_row(x) for x in rows]
 
+NOLR_PRE = "BINA-LR-"   # bina LR wale bill ki andar ki entry (LR list / register mein nahi dikhti)
+
+def is_nolr(x):
+    return bool((x or {}).get("no_lr")) or str((x or {}).get("lr_no", "")).startswith(NOLR_PRE)
+
+def lr_show(no):
+    """Bill / PDF par LR number; bina LR wale bill mein khaali."""
+    return "" if str(no or "").startswith(NOLR_PRE) else str(no or "")
+
+def lr_all(with_nolr=False):
+    """Saare saved LR, sabse naya pehle. with_nolr=True: bina LR wale bill bhi."""
+    out = _lr_all_raw()
+    return out if with_nolr else [x for x in out if not is_nolr(x)]
+
 def _norm_no(no):
     return str(no or "").strip().upper()
 
 def lr_exists(no):
     n = _norm_no(no)
-    return bool(n) and any(_norm_no(x["lr_no"]) == n for x in lr_all())
+    return bool(n) and any(_norm_no(x["lr_no"]) == n for x in lr_all(True))
 
 @st.cache_data(ttl=60, show_spinner=False)
 def lr_numbers():
@@ -161,7 +177,7 @@ def lr_get(no):
     """Ek saved LR (ya None)."""
     n = _norm_no(no)
     try:
-        return next((x for x in lr_all() if _norm_no(x["lr_no"]) == n), None)
+        return next((x for x in lr_all(True) if _norm_no(x["lr_no"]) == n), None)
     except Exception:
         return None
 
@@ -1308,7 +1324,7 @@ def bill_party_delete(name):
 def bill_numbers(skip_lr=None, rows=None):
     out = {}
     try:
-        for x in (rows if rows is not None else lr_all()):
+        for x in (rows if rows is not None else lr_all(True)):
             b = x.get("bill") or {}
             if b.get("inv_no") and _norm_no(x["lr_no"]) != _norm_no(skip_lr):
                 out[_norm_no(b["inv_no"])] = x["lr_no"]
@@ -1400,7 +1416,7 @@ def qty_total(lines):
     u0 = next((re.match(r"\s*[\d,.]+\s*(.*)$", str(l.get("qty"))).group(1).strip() for l in lines), unit)
     return f"{tot:g} {u0}"
 
-def bill_defaults(d):
+def _bill_defaults_lr(d):
     """LR se bill ke shuru ke details."""
     ln = lr_line(d)
     qty, descr = ln["qty"], ln["descr"]
@@ -1411,6 +1427,28 @@ def bill_defaults(d):
             "ref": "", "order": d.get("po_no", ""), "other": (f"E-Way Bill {d['eway']}" if d.get("eway") else ""), "lading": "", "remarks": "",
             "descr": descr, "hsn": "996791", "qty": qty,
             "amount": ln["amount"], "sign": True}
+
+def bill_defaults(d, *a, **k):
+    """LR se bill ke shuru ke details (bina LR ho to sab khaali)."""
+    b = _bill_defaults_lr(d, *a, **k)
+    if is_nolr(d):
+        if str(b.get("inv_no", "")).startswith(NOLR_PRE):   # bill no. LR no. se banta tha - bina LR mein naya number
+            try:
+                _u = {str((x.get("bill") or {}).get("inv_no", "")).strip().upper() for x in lr_all(True)}
+            except Exception:
+                _u = set()
+            _n = 1
+            while f"B-{_n}" in _u:
+                _n += 1
+            b["inv_no"] = f"B-{_n}"
+        for k_ in ("buyer", "shipto", "dn", "disp_doc", "through", "dest", "vehicle", "descr", "qty", "amount", "rate", "lading"):
+            if k_ in b:
+                b[k_] = ""
+        if "bill_to" in b:
+            b["bill_to"] = "Doosri party"
+        b["lines"] = [{"lr_no": d["lr_no"], "descr": "", "qty": "", "rate": "", "runit": "FIXED", "amount": ""}]
+        b["lrs"] = [d["lr_no"]]
+    return b
 
 def _rupee(c, x, y, sz):
     """Rupee ka nishaan (Helvetica mein nahi hota), x,y = baseline ka baayan kona."""
@@ -1535,6 +1573,7 @@ def make_bill_pdf(d, b):
             return yv
         y0 = 129
         ly = party(y0, "Buyer (Bill to)", b.get("buyer"), b.get("buyer_addr"), b.get("buyer_gstin"), b.get("buyer_state"))
+        lrs = [x for x in (lr_show(x) for x in lrs) if x]   # bina LR wale bill mein LR No khaali
         lr_txt = ", ".join(lrs) if len(lrs) <= 4 else f"{lrs[0]} ... {lrs[-1]} ({len(lrs)} LR)"
         ry = y0
         for k, v in (("Invoice No.", b.get("inv_no")), ("Dated", fmt_d(b.get("inv_date"))), ("LR No.", lr_txt),
@@ -1746,7 +1785,7 @@ def make_bill_pdf(d, b):
         for i_, (x, w) in enumerate(zip(blines, wraps)):
             y_ = ly
             T((CX[0] + CX[1]) / 2, y_, str(i_ + 1), min(fs, 8), B, "c")
-            T(CX[1] + 3, y_, x.get("lr_no"), min(fs, 8), B, maxw=CX[2] - CX[1] - 5)
+            T(CX[1] + 3, y_, lr_show(x.get("lr_no")), min(fs, 8), B, maxw=CX[2] - CX[1] - 5)
             for ln in (w or [""]):
                 T(CX[2] + 5, ly, ln, fs, B); ly += lh
             T((CX[3] + CX[4]) / 2, y_, b.get("hsn"), min(fs, 8), B, "c", maxw=CX[4] - CX[3] - 4)
@@ -1781,7 +1820,7 @@ def bill_qr_payload(d, b):
         return link
     grand = tax_calc(b)[4]
     rows = [("Invoice", b.get("inv_no")), ("Date", fmt_d(b.get("inv_date"))), ("Party", b.get("buyer")), ("GSTIN", b.get("buyer_gstin")),
-            ("LR", (lambda l: ", ".join(l) if len(l) <= 5 else f"{l[0]} ... {l[-1]} ({len(l)} LR)")(b.get("lrs") or [d.get("lr_no", "")])),
+            ("LR", (lambda l: ", ".join(l) if len(l) <= 5 else f"{l[0]} ... {l[-1]} ({len(l)} LR)")([x for x in (lr_show(x) for x in (b.get("lrs") or [d.get("lr_no", "")])) if x])),
             ("Truck", b.get("vehicle") if len(b.get("lrs") or []) <= 5 else ""), ("Amount", "Rs " + inr(grand)), ("From", cfg("COMPANY_NAME"))]
     return "\n".join(f"{k}: {v}" for k, v in rows if v)
 
@@ -1795,7 +1834,7 @@ def _draw_qr(c, text, x, ytop, size, H):
                 c.rect(x + k_ * cq, H - (ytop + (r_ + 1) * cq), cq + 0.1, cq + 0.1, stroke=0, fill=1)
 
 def bill_pdf_name(d, b):
-    s = re.sub(r"[^A-Za-z0-9 ._-]+", " ", f"Bill {b.get('inv_no', '')} {b.get('buyer', '')} LR {d.get('lr_no', '')}")
+    s = re.sub(r"[^A-Za-z0-9 ._-]+", " ", f"Bill {b.get('inv_no', '')} {b.get('buyer', '')}" + (f" LR {d.get('lr_no', '')}" if lr_show(d.get("lr_no")) else ""))
     return re.sub(r"\s+", "_", s.strip())[:120] + ".pdf"
 
 def save_bill_print_cb(d, b):
@@ -1837,7 +1876,9 @@ def save_bill(d, b, auto=False):
         if not b.get("ship_same", True):
             old = bill_parties().get(_pkey(b.get("shipto", "")), {})
             bill_party_save(b.get("shipto", ""), b.get("ship_addr", ""), b.get("ship_gstin", ""), b.get("ship_state", ""), old.get("tax", "NONE"))
-        ss["bmsg"] = ("success", f"Bill {b['inv_no']} (LR {', '.join(lrs)}) save ho gaya.")
+        ss["bmsg"] = ("success", f"Bill {b['inv_no']} " + ("(bina LR)" if is_nolr(d) else f"(LR {', '.join(lrs)})") + " save ho gaya.")
+        if is_nolr(d):
+            ss["_nolr_next"] = d["lr_no"]; ss.pop("b_nolr_new", None)   # agli baar yahi bill chuna rahe
         return True
     except Exception as e:
         ss["bmsg"] = ("error", f"Bill save nahi hua: {e}")
@@ -1890,6 +1931,10 @@ def _bill_to_cb(d):
         ss["b_buyer"] = d.get("consignor", "")
     elif ch == "Consignee":
         ss["b_buyer"] = d.get("consignee", "")
+    if ch not in ("Consignor", "Consignee"):   # teesri party: naam khud likhein (ya saved party chunein)
+        for k_ in ("b_buyer", "b_buyer_addr", "b_buyer_gstin"):
+            ss[k_] = ""
+        ss["b_tp_pick"] = None
     _fill_party("buyer")
     if ch in ("Consignor", "Consignee"):
         _lr_gst_into("buyer", d.get(ch.lower() + "_gst"))
@@ -1973,14 +2018,40 @@ def _gst_state_cb(prefix):
     if code in GST_STATES:
         ss[f"b_{prefix}_state"] = code
 
+def _tp_pick_cb():
+    """Teesri party: saved party chuni to naam/address/GSTIN bhar do."""
+    ss = st.session_state
+    if ss.get("b_tp_pick"):
+        ss["b_buyer"] = ss["b_tp_pick"]; _fill_party("buyer")
+
+def _pn_list():
+    try:
+        return sorted({(p.get("name") or "").strip() for p in bill_parties().values() if (p.get("name") or "").strip()}, key=str.upper)
+    except Exception:
+        return []
+
+B_MODE_LR, B_MODE_NOLR = "🚚 LR se bill", "📝 Bina LR ka bill (sirf Invoice)"
+
+def _nolr_new_cb():
+    st.session_state["b_nolr_new"] = NOLR_PRE + dt.datetime.now().strftime("%Y%m%d%H%M%S%f")
+    st.session_state["b_nolr_pick"] = "__new__"; st.session_state["b_for"] = None
+
 def bill_page():
     ss = st.session_state
     try:
-        rows = lr_all()
+        rows_all = lr_all(True)
     except Exception as e:
         st.error(f"Saved LR nahi mil paye: {e}"); return
+    nl = {r["lr_no"]: r for r in rows_all if is_nolr(r)}
+    if ss.get("bill_lr") in nl:   # Saved Bills se bina LR wala bill khola
+        ss["b_mode"] = B_MODE_NOLR; ss["b_nolr_pick"] = ss["bill_lr"]; ss["bill_lr"] = None; ss["b_for"] = None
+    st.radio("Bill kaise banayein?", [B_MODE_LR, B_MODE_NOLR], key="b_mode", horizontal=True,
+             help="Kuch party ko LR nahi chahiye, sirf invoice - unke liye 'Bina LR ka bill' chunein.")
+    if ss.get("b_mode") == B_MODE_NOLR:
+        return _nolr_bill_page(nl)
+    rows = [r for r in rows_all if not is_nolr(r)]
     if not rows:
-        st.info("Pehle LR save karein, phir uska bill yahan banega."); return
+        st.info("Pehle LR save karein, phir uska bill yahan banega. Bina LR ka bill banana ho to upar '📝 Bina LR ka bill' chunein."); return
     nos = [r["lr_no"] for r in rows]
     want = ss.get("bill_lr")
     if want in nos:
@@ -1998,6 +2069,37 @@ def bill_page():
         st.info(f"LR {d['lr_no']} pehle se bill {bi.get('inv_no')} mein hai (LR {bi['lr']} ke saath).")
         st.button(f"🧾 Bill {bi.get('inv_no')} kholein", type="primary", on_click=open_bill_cb, args=(bi["lr"],))
         return
+    _bill_body(d, rows, byno)
+
+def _nolr_bill_page(nl):
+    """Bina LR ka bill: party aur lines khud bharein."""
+    ss = st.session_state
+    opts = ["__new__"] + sorted(nl, key=lambda k: str((nl[k].get("bill") or {}).get("inv_date", "")), reverse=True)
+    if ss.get("_nolr_next") in opts:   # abhi save hua bill hi chuna rahe
+        ss["b_nolr_pick"] = ss.pop("_nolr_next")
+    if ss.get("b_nolr_pick") not in opts:
+        ss["b_nolr_pick"] = "__new__"
+    if ss["b_nolr_pick"] == "__new__" and not ss.get("b_nolr_new"):
+        ss["b_nolr_new"] = NOLR_PRE + dt.datetime.now().strftime("%Y%m%d%H%M%S%f")
+    def _lab(k):
+        if k == "__new__":
+            return "➕ Naya bill (bina LR)"
+        b_ = nl[k].get("bill") or {}
+        return f"{b_.get('inv_no', '')} | {b_.get('buyer', '')} | {b_.get('inv_date', '')}"
+    c1, c2 = st.columns([3, 1])
+    c1.selectbox("Kaunsa bill?", opts, key="b_nolr_pick", format_func=_lab)
+    c2.button("➕ Naya", use_container_width=True, on_click=_nolr_new_cb, key="b_nolr_newbtn")
+    k = ss["b_nolr_pick"]
+    if k == "__new__":
+        d = {kk: "" for kk in KEYS}
+        d.update({"lr_no": ss["b_nolr_new"], "no_lr": True, "items": [], "date": str(dt.date.today()), "sign": True})
+    else:
+        d = nl[k]
+    _bill_body(d, [], {d["lr_no"]: d})
+
+def _bill_body(d, rows, byno):
+    ss = st.session_state
+    nolr = is_nolr(d)
     if ss.get("b_for") != d["lr_no"] or "b_inv_no" not in ss:   # doosre page se laute to bhi bill dobara bharo
         _load_bill_state(d)
     if d.get("bill"):
@@ -2008,7 +2110,7 @@ def bill_page():
             return False
         bi_ = r.get("billed_in") or {}
         return not bi_ or _norm_no(bi_.get("lr")) == _norm_no(d["lr_no"])
-    free = [r["lr_no"] for r in rows if _free(r)]
+    free = [] if nolr else [r["lr_no"] for r in rows if _free(r)]
     ss["b_more"] = [x for x in ss.get("b_more", []) if x in free]
     st.multiselect("➕ Is bill mein aur LR jodein (ek se zyada LR ka ek bill)", free, key="b_more", on_change=_more_cb, args=(d, byno),
                    format_func=lambda n: f"{n} | {fmt_d(byno[n]['date'])} | {byno[n]['consignor']} → {byno[n]['consignee']} | Rs {inr(lr_total(byno[n]))}")
@@ -2025,8 +2127,14 @@ def bill_page():
         st.warning(f"⚠️ Invoice No {ss['b_inv_no']} pehle se LR {used[_norm_no(ss['b_inv_no'])]} ke bill mein hai! Doosra number daalein.")
 
     st.markdown("**Buyer (Bill to)**")
-    st.radio("Bill kiske naam?", ["Consignor", "Consignee", "Doosri party"], key="b_bill_to", horizontal=True,
-             on_change=_bill_to_cb, args=(d,))
+    if nolr:
+        ss["b_bill_to"] = 'Doosri party'
+    else:
+        st.radio("Bill kiske naam?", ["Consignor", "Consignee", "Doosri party"], key="b_bill_to", format_func=lambda o: "Teesri party (naam likhein)" if o in ("Doosri party", "Third Party") else o, horizontal=True,
+                 on_change=_bill_to_cb, args=(d,))
+    if st.session_state.get("b_bill_to") in ("Doosri party", "Third Party") and _pn_list():
+        st.selectbox("📋 Saved party chunein (ya neeche naya naam likhein)", _pn_list(), index=None, key="b_tp_pick",
+                     placeholder="Naam type karke dhoondhein", on_change=_tp_pick_cb)
     st.text_input("Party ka naam", key="b_buyer", on_change=_fill_party, args=("buyer",))
     st.text_area("Address", key="b_buyer_addr", height=80, placeholder="Address (har line alag)")
     g1, g2 = st.columns(2)
@@ -2047,13 +2155,13 @@ def bill_page():
         if f"bl_u_{k}" not in ss:
             ss[f"bl_u_{k}"] = "FIXED"
         l0, l2, l4, l5, l3 = st.columns([1.1, 1.2, 1.1, 1.1, 1.3])
-        l0.text_input("LR No.", value=k, disabled=True, key=f"bl_show_{k}")
+        l0.text_input("LR No." if not nolr else "Line", value=k if not nolr else str(i + 1), disabled=True, key=f"bl_show_{k}")
         l2.text_input("Quantity", key=f"bl_q_{k}", on_change=_rate_cb, args=(k,))
         l4.text_input("Rate Rs.", key=f"bl_r_{k}", on_change=_rate_cb, args=(k,), placeholder="jaise 850",
                       help="Rate daalte hi Amount apne aap ban jaata hai (Quantity x Rate). Amount haath se bhi badal sakte hain.")
         l5.selectbox("Rate kis par", list(RATE_UNITS), key=f"bl_u_{k}", format_func=RATE_UNITS.get, on_change=_rate_cb, args=(k,))
         l3.text_input("Amount Rs.", key=f"bl_a_{k}")
-        st.text_area(f"Description (LR {k})", key=f"bl_d_{k}", height=72)
+        st.text_area(f"Description (LR {k})" if not nolr else "Description (kya kaam / saamaan, kahan se kahan)", key=f"bl_d_{k}", height=72)
         _x = lr_extra(byno[k])
         if _x[0]:
             st.caption(f"Amount mein LR ke baaki charges bhi hain: {_x[1].title()}")
@@ -2439,7 +2547,7 @@ def saved_bills_page():
     ss = st.session_state
     st.subheader("🗂️ Saved Bills")
     try:
-        rows = [r for r in lr_all() if (r.get("bill") or {}).get("inv_no")]
+        rows = [r for r in lr_all(True) if (r.get("bill") or {}).get("inv_no")]
     except Exception as e:
         st.error(f"Bills nahi mil paye: {e}"); return
     if not rows:
@@ -2466,7 +2574,7 @@ def saved_bills_page():
     for r in shown:
         b = r["bill"]; rate, igst, taxable, tax, grand = tax_calc(b)
         tot_t += taxable; tot_g += grand
-        table.append({"Invoice No": b.get("inv_no"), "Date": fmt_d(b.get("inv_date")), "LR No": ", ".join(b.get("lrs") or [r["lr_no"]]),
+        table.append({"Invoice No": b.get("inv_no"), "Date": fmt_d(b.get("inv_date")), "LR No": "Bina LR" if is_nolr(r) else ", ".join(b.get("lrs") or [r["lr_no"]]),
                       "Party (Bill to)": b.get("buyer"), "GSTIN": b.get("buyer_gstin", ""),
                       "GST": TAX_OPTS.get(tax_mode(b.get("tax")), ""), "Amount": inr(taxable),
                       "Tax": inr(tax) if tax else "", "Bill Total": inr(grand)})
@@ -3664,7 +3772,7 @@ def backup_make():
             if not _bk_skip(x.get("lr_no")):
                 out["rows"].append({"lr_no": x["lr_no"], "data": x.get("data") or "", "updated": x.get("updated") or ""})
     else:
-        for d in lr_all():
+        for d in lr_all(True):
             out["rows"].append({"lr_no": d["lr_no"], "data": json.dumps(lr_pack(d), ensure_ascii=False), "updated": d.get("_updated", "")})
     with db() as c:   # Company Details aur baaki settings
         try:
